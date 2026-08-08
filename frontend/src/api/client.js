@@ -113,6 +113,9 @@ export const api = {
   pendingInterviews: () => request('/interviews/pending-review'),
   decide: (reportId, b) =>
     request(`/interviews/reports/${reportId}/decide`, { method: 'POST', body: b }),
+  listNotes: (sid) => request(`/interviews/${sid}/notes`),
+  addNote: (sid, body) =>
+    request(`/interviews/${sid}/notes`, { method: 'POST', body: { body } }),
 
   command: (text) => request('/console/command', { method: 'POST', body: { text } }),
   activity: () => request('/console/activity'),

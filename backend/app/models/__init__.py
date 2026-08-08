@@ -209,6 +209,20 @@ class InterviewReport(Base, TimestampMixin):
     decision_note: Mapped[str] = mapped_column(Text, default="")
 
 
+class InterviewNote(Base, TimestampMixin):
+    """A recruiter-authored note attached to a live or completed interview session."""
+
+    __tablename__ = "interview_notes"
+    __table_args__ = (Index("ix_interview_notes_session", "session_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=_uuid)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id"), nullable=False, index=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("interview_sessions.id"), nullable=False)
+    author_id: Mapped[str] = mapped_column(ForeignKey("users.id"), nullable=False)
+    author_name: Mapped[str] = mapped_column(String(200), default="")
+    body: Mapped[str] = mapped_column(Text, default="")
+
+
 class Task(Base, TimestampMixin):
     """Async unit of agent work. The API enqueues; the worker consumes."""
 
@@ -252,6 +266,7 @@ __all__ = [
     "OutreachDraft",
     "InterviewSession",
     "InterviewReport",
+    "InterviewNote",
     "Task",
     "AuditLog",
 ]

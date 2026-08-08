@@ -16,6 +16,7 @@ Routes:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
@@ -208,13 +209,75 @@ async def complete_interview(
 
 # ---------- WebSockets ----------
 
+# Types that must not be persisted to the broadcaster's history — replaying an
+# old SDP offer to a fresh subscriber would wedge WebRTC handshakes.
+_TRANSIENT_TYPES = frozenset({"rtc-offer", "rtc-answer", "rtc-ice", "hr-leave"})
+
+
+async def _relay(
+    websocket: WebSocket,
+    session_id: str,
+    role: str,
+    *,
+    replay_history: bool,
+) -> None:
+    """Bidirectional pump between one WebSocket and the session's broadcast channel.
+
+    Every message received on the socket is tagged with `from: role` and pushed
+    to the channel; every event from the channel is delivered to the socket
+    unless it originated from this same role (avoids self-echo, which would
+    break WebRTC signalling).
+    """
+    history, queue = await broadcaster.subscribe(session_id)
+    try:
+        if replay_history:
+            for event in history:
+                await websocket.send_json(event)
+
+        async def reader() -> None:
+            while True:
+                raw = await websocket.receive_text()
+                try:
+                    event = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                event["from"] = role
+                event.setdefault("at", datetime.now(timezone.utc).isoformat())
+                await broadcaster.publish(
+                    session_id, event, transient=event.get("type") in _TRANSIENT_TYPES,
+                )
+
+        async def writer() -> None:
+            while True:
+                event = await queue.get()
+                if event.get("from") == role:
+                    # Never echo back to the sender.
+                    continue
+                await websocket.send_json(event)
+
+        r_task = asyncio.create_task(reader())
+        w_task = asyncio.create_task(writer())
+        done, pending = await asyncio.wait(
+            {r_task, w_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        for task in pending:
+            task.cancel()
+        for task in done:
+            exc = task.exception()
+            if exc and not isinstance(exc, WebSocketDisconnect):
+                raise exc
+    finally:
+        await broadcaster.unsubscribe(session_id, queue)
+
+
 @router.websocket("/interview/{token}/live")
 async def candidate_ws(websocket: WebSocket, token: str) -> None:
-    """Candidate pushes lightweight live-transcript events as they speak.
+    """Candidate pushes transcript events; also relays WebRTC signalling from HR.
 
-    Message shape (JSON): {"type": "partial"|"final"|"question", ...}
-    We only forward — persistence happens via POST /segment. That split keeps
-    the DB write once-per-question rather than tens of times per second.
+    Transcript events: {"type": "partial"|"final"|"question", ...}
+    Barge-in signalling: {"type": "rtc-offer"|"rtc-answer"|"rtc-ice"|"hr-leave", ...}
     """
     await websocket.accept()
     db = SessionLocal()
@@ -235,18 +298,13 @@ async def candidate_ws(websocket: WebSocket, token: str) -> None:
         return
 
     try:
-        while True:
-            raw = await websocket.receive_text()
-            try:
-                event = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            event["at"] = datetime.now(timezone.utc).isoformat()
-            await broadcaster.publish(session_id, event)
+        # Candidates don't need to replay history — they generated it.
+        await _relay(websocket, session_id, role="candidate", replay_history=False)
     except WebSocketDisconnect:
         return
     except Exception:  # noqa: BLE001
         logger.exception("candidate ws error for session %s", session_id)
+    finally:
         try:
             await websocket.close()
         except Exception:  # noqa: BLE001
@@ -258,11 +316,10 @@ async def recruiter_watch_ws(
     websocket: WebSocket,
     session_id: str,
 ) -> None:
-    """Recruiter subscribes to live transcript for one session.
+    """Recruiter subscribes to live transcript AND drives barge-in signalling.
 
     Auth: browser passes ?token=<jwt access token> as a query param because
-    WebSocket clients can't set Authorization headers. We validate + tenant-
-    scope the same way as REST endpoints.
+    WebSocket clients can't set Authorization headers.
     """
     token = websocket.query_params.get("token")
     if not token:
@@ -288,19 +345,13 @@ async def recruiter_watch_ws(
         db.close()
 
     await websocket.accept()
-    history, queue = await broadcaster.subscribe(session_id)
     try:
-        for event in history:
-            await websocket.send_json(event)
-        while True:
-            event = await queue.get()
-            await websocket.send_json(event)
+        await _relay(websocket, session_id, role="recruiter", replay_history=True)
     except WebSocketDisconnect:
         return
     except Exception:  # noqa: BLE001
         logger.exception("watch ws error for session %s", session_id)
     finally:
-        await broadcaster.unsubscribe(session_id, queue)
         try:
             await websocket.close()
         except Exception:  # noqa: BLE001

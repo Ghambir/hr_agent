@@ -37,14 +37,23 @@ class LiveBroadcast:
         self._channels: dict[str, _Channel] = {}
         self._lock = asyncio.Lock()
 
-    async def publish(self, session_id: str, event: dict[str, Any]) -> None:
+    async def publish(
+        self, session_id: str, event: dict[str, Any], *, transient: bool = False
+    ) -> None:
+        """Deliver an event to every subscriber of this session.
+
+        `transient=True` skips history — used for WebRTC signalling (offer,
+        answer, ICE) so a recruiter opening Watch-Live later doesn't replay
+        stale handshake messages.
+        """
         async with self._lock:
             channel = self._channels.setdefault(session_id, _Channel())
-            channel.history.append(event)
-            # Cap history at 500 events; enough for a 15-minute interview but
-            # prevents unbounded growth if something loops.
-            if len(channel.history) > 500:
-                channel.history = channel.history[-500:]
+            if not transient:
+                channel.history.append(event)
+                # Cap history at 500 events; enough for a 15-minute interview but
+                # prevents unbounded growth if something loops.
+                if len(channel.history) > 500:
+                    channel.history = channel.history[-500:]
             queues = list(channel.subscribers)
         for queue in queues:
             try:

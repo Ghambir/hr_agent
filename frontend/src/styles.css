@@ -390,12 +390,27 @@ label { display: block; font-size: 12px; color: var(--mist); margin-bottom: 5px;
 }
 
 /* --- Recruiter live-watch panel --- */
+.watch-live-grid {
+  display: grid; grid-template-columns: 1fr 300px; gap: 12px;
+}
+@media (max-width: 720px) {
+  .watch-live-grid { grid-template-columns: 1fr; }
+}
 .watch-live {
   border: 1px solid var(--line); border-radius: 4px; padding: 12px;
   background: var(--slate-2); max-height: 320px; overflow-y: auto;
 }
 .watch-row { padding: 8px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
 .watch-row:last-child { border-bottom: none; }
+.watch-notes {
+  border: 1px solid var(--line); border-radius: 4px; padding: 12px;
+  background: var(--slate-2); display: flex; flex-direction: column;
+}
+.notes-list { flex: 1; max-height: 220px; overflow-y: auto; }
+.note-item { padding: 6px 0; border-bottom: 1px dashed var(--line); }
+.note-item:last-child { border-bottom: none; }
+.note-meta { margin-bottom: 2px; }
+.note-body { font-size: 13px; white-space: pre-wrap; }
 .pulse {
   width: 8px; height: 8px; border-radius: 50%; background: var(--mist);
   display: inline-block; margin-right: 4px;

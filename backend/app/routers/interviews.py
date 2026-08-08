@@ -19,20 +19,25 @@ from app.core.db import get_db
 from app.deps import Principal, get_owned_or_404, get_principal, require_role, scoped
 from app.models import (
     Candidate,
+    InterviewNote,
     InterviewReport,
     InterviewSession,
     Job,
     Tenant,
+    User,
 )
 from app.schemas import (
     ConsentRequest,
     InterviewDecision,
+    InterviewNoteCreate,
+    InterviewNoteOut,
     InterviewReportOut,
     InterviewSessionOut,
     ScheduleInterviewRequest,
     TranscriptCallback,
 )
 from app.services import audit
+from app.services.live_broadcast import broadcaster
 from app.services.telephony import TelephonyError, build_prompts, get_telephony
 
 logger = logging.getLogger("hireagent.interviews")
@@ -386,6 +391,72 @@ def get_session(
     db: Session = Depends(get_db),
 ) -> InterviewSession:
     return get_owned_or_404(db, InterviewSession, session_id, principal)
+
+
+@router.get(
+    "/interviews/{session_id}/notes",
+    response_model=list[InterviewNoteOut],
+)
+def list_notes(
+    session_id: str,
+    principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
+) -> list[InterviewNote]:
+    get_owned_or_404(db, InterviewSession, session_id, principal)
+    stmt = (
+        select(InterviewNote)
+        .where(InterviewNote.session_id == session_id)
+        .where(InterviewNote.tenant_id == principal.tenant_id)
+        .order_by(InterviewNote.created_at.asc())
+    )
+    return list(db.scalars(stmt).all())
+
+
+@router.post(
+    "/interviews/{session_id}/notes",
+    response_model=InterviewNoteOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_note(
+    session_id: str,
+    payload: InterviewNoteCreate,
+    principal: Principal = Depends(require_role("recruiter")),
+    db: Session = Depends(get_db),
+) -> InterviewNote:
+    """Append one HR note to the session. Broadcasts live so co-watchers see it."""
+    get_owned_or_404(db, InterviewSession, session_id, principal)
+    user = db.get(User, principal.user_id)
+    note = InterviewNote(
+        tenant_id=principal.tenant_id,
+        session_id=session_id,
+        author_id=principal.user_id,
+        author_name=(user.full_name or user.email) if user else "recruiter",
+        body=payload.body.strip(),
+    )
+    db.add(note)
+    db.flush()
+    audit.record(
+        db,
+        tenant_id=principal.tenant_id,
+        actor=principal.user_id,
+        action="interview.note_added",
+        entity_type="interview_session",
+        entity_id=session_id,
+        meta={"note_id": note.id},
+    )
+    db.commit()
+    db.refresh(note)
+    await broadcaster.publish(
+        session_id,
+        {
+            "type": "note",
+            "note_id": note.id,
+            "author_name": note.author_name,
+            "body": note.body,
+            "at": note.created_at.isoformat(),
+        },
+    )
+    return note
 
 
 def _evaluate_and_report(db: Session, session: InterviewSession) -> None:

@@ -163,6 +163,19 @@ class InterviewDecision(BaseModel):
     note: str = ""
 
 
+class InterviewNoteCreate(BaseModel):
+    body: str = Field(min_length=1, max_length=2000)
+
+
+class InterviewNoteOut(ORMModel):
+    id: str
+    session_id: str
+    author_id: str
+    author_name: str
+    body: str
+    created_at: datetime
+
+
 # ---------- tasks ----------
 class TaskOut(ORMModel):
     id: str

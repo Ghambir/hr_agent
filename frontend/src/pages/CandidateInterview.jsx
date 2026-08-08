@@ -22,10 +22,11 @@ export default function CandidateInterview() {
   const [qIndex, setQIndex] = useState(0)
   const [partial, setPartial] = useState('')
   const [answer, setAnswer] = useState('')
-  const [phase, setPhase] = useState('idle') // idle | speaking | listening | thinking
+  const [phase, setPhase] = useState('idle') // idle | speaking | listening | thinking | recruiter
   const [busy, setBusy] = useState(false)
   const [ttsWarning, setTtsWarning] = useState(false)
   const [elapsed, setElapsed] = useState(0)
+  const [recruiterLive, setRecruiterLive] = useState(false)
 
   const startedAt = useRef(null)
   const wsRef = useRef(null)
@@ -33,6 +34,10 @@ export default function CandidateInterview() {
   const silenceTimerRef = useRef(null)
   const answerRef = useRef('')      // mirrors `answer` for use inside timers
   const advancingRef = useRef(false) // guard against double-advance
+  const pcRef = useRef(null)        // RTCPeerConnection for recruiter barge-in
+  const localStreamRef = useRef(null)
+  const remoteAudioRef = useRef(null)
+  const recruiterLiveRef = useRef(false)
 
   const load = useCallback(async () => {
     try {
@@ -56,21 +61,113 @@ export default function CandidateInterview() {
     return () => clearInterval(id)
   }, [stage])
 
-  // Live WebSocket for the recruiter's Watch-Live panel.
+  // Live WebSocket for the recruiter's Watch-Live panel — also carries the
+  // WebRTC signalling channel used when the recruiter barges into the call.
   useEffect(() => {
     if (stage !== 'interview' || wsRef.current) return
     try {
       const ws = new WebSocket(wsUrl(`/interview/${token}/live`))
       ws.onopen = () => { wsRef.current = ws }
       ws.onclose = () => { if (wsRef.current === ws) wsRef.current = null }
+      ws.onmessage = (m) => {
+        let ev
+        try { ev = JSON.parse(m.data) } catch { return }
+        // Only handle recruiter-originated events; the backend already
+        // filters our own echoes but be defensive.
+        if (ev.from === 'candidate') return
+        if (ev.type === 'rtc-offer') handleRecruiterOffer(ev)
+        else if (ev.type === 'rtc-ice') handleRecruiterIce(ev)
+        else if (ev.type === 'hr-leave') endRecruiterCall()
+      }
       return () => { try { ws.close() } catch { /* ignore */ } }
     } catch { /* best-effort */ }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stage, token])
 
   const sendWs = (obj) => {
     if (wsRef.current?.readyState === 1) {
       try { wsRef.current.send(JSON.stringify(obj)) } catch { /* ignore */ }
     }
+  }
+
+  // --- Recruiter barge-in (WebRTC) ---
+
+  const pauseAiVoiceLoop = useCallback(() => {
+    // Silence the AI's TTS and stop the STT so the recruiter's voice isn't
+    // treated as a candidate answer, and their words aren't drowned out.
+    try { window.speechSynthesis?.cancel() } catch { /* ignore */ }
+    stopMic()
+    if (silenceTimerRef.current) { clearTimeout(silenceTimerRef.current); silenceTimerRef.current = null }
+    setPhase('recruiter')
+  }, [stopMic])
+
+  const resumeAiVoiceLoop = useCallback(async () => {
+    // Re-play the current question and hand the mic back to the AI loop, so
+    // the candidate can pick up where they left off.
+    if (stage !== 'interview') return
+    const q = session?.questions?.[qIndex]
+    if (q) {
+      await speak(q.text)
+      await new Promise((r) => setTimeout(r, AI_TO_MIC_GAP_MS))
+    }
+    startMic()
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stage, qIndex, session])
+
+  async function handleRecruiterOffer(ev) {
+    if (recruiterLiveRef.current) return  // ignore duplicates
+    recruiterLiveRef.current = true
+    setRecruiterLive(true)
+    pauseAiVoiceLoop()
+    try {
+      const pc = new RTCPeerConnection({
+        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+      })
+      pcRef.current = pc
+      pc.onicecandidate = (e) => {
+        if (e.candidate) sendWs({ type: 'rtc-ice', candidate: e.candidate })
+      }
+      pc.ontrack = (e) => {
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = e.streams[0]
+          remoteAudioRef.current.play().catch(() => { /* autoplay may need user gesture */ })
+        }
+      }
+      pc.onconnectionstatechange = () => {
+        if (['failed', 'closed', 'disconnected'].includes(pc.connectionState)) {
+          endRecruiterCall()
+        }
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      localStreamRef.current = stream
+      stream.getAudioTracks().forEach((t) => pc.addTrack(t, stream))
+      await pc.setRemoteDescription(new RTCSessionDescription(ev.sdp))
+      const answer = await pc.createAnswer()
+      await pc.setLocalDescription(answer)
+      sendWs({ type: 'rtc-answer', sdp: pc.localDescription })
+    } catch (e) {
+      setErr(`Recruiter join failed: ${e.message}`)
+      endRecruiterCall()
+    }
+  }
+
+  async function handleRecruiterIce(ev) {
+    const pc = pcRef.current
+    if (!pc || !ev.candidate) return
+    try { await pc.addIceCandidate(new RTCIceCandidate(ev.candidate)) }
+    catch { /* ignore late/dup ICE */ }
+  }
+
+  function endRecruiterCall() {
+    if (!recruiterLiveRef.current && !pcRef.current) return
+    recruiterLiveRef.current = false
+    setRecruiterLive(false)
+    try { pcRef.current?.close() } catch { /* ignore */ }
+    pcRef.current = null
+    try { localStreamRef.current?.getTracks().forEach((t) => t.stop()) } catch { /* ignore */ }
+    localStreamRef.current = null
+    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null
+    resumeAiVoiceLoop()
   }
 
   // TTS with autoplay-recovery. Chrome will silently mute the first speak()
@@ -322,6 +419,7 @@ export default function CandidateInterview() {
                   {phase === 'speaking' && 'AI is speaking…'}
                   {phase === 'listening' && 'Listening — speak your answer'}
                   {phase === 'thinking' && 'Got it, next question coming…'}
+                  {phase === 'recruiter' && 'Recruiter is on the line — speak with them'}
                   {phase === 'idle' && 'Connecting…'}
                 </div>
                 <div className="call-timer">{mmss(elapsed)} · Q{qIndex + 1}/{total}</div>
@@ -330,6 +428,13 @@ export default function CandidateInterview() {
                 End call
               </button>
             </div>
+            <audio ref={remoteAudioRef} autoPlay playsInline />
+            {recruiterLive && (
+              <div className="err" style={{ borderLeftColor: 'var(--go)' }}>
+                <strong>A recruiter has joined the call.</strong>
+                <div className="small muted">The AI is paused. You're now speaking with a person.</div>
+              </div>
+            )}
 
             <h1 className="candidate-question">{currentQ || 'Loading question…'}</h1>
 

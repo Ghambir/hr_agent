@@ -271,7 +271,26 @@ function WatchLive({ sessionId }) {
   const [events, setEvents] = useState([])
   const [connected, setConnected] = useState(false)
   const [err, setErr] = useState('')
+  const [notes, setNotes] = useState([])
+  const [draft, setDraft] = useState('')
+  const [savingNote, setSavingNote] = useState(false)
+  const [callState, setCallState] = useState('idle') // idle | connecting | live
+  const wsRef = useRef(null)
+  const pcRef = useRef(null)
+  const localStreamRef = useRef(null)
+  const remoteAudioRef = useRef(null)
   const scroller = useRef(null)
+
+  const sendWs = (obj) => {
+    if (wsRef.current?.readyState === 1) {
+      try { wsRef.current.send(JSON.stringify(obj)) } catch { /* ignore */ }
+    }
+  }
+
+  useEffect(() => {
+    // Prime the notes list from the DB so refreshes don't lose history.
+    api.listNotes(sessionId).then(setNotes).catch(() => { /* ignore */ })
+  }, [sessionId])
 
   useEffect(() => {
     const t = tokens.get()?.access_token
@@ -279,13 +298,43 @@ function WatchLive({ sessionId }) {
     const url = `${wsUrl(`/interviews/${sessionId}/watch`)}${wsUrl('/').includes('?') ? '&' : '?'}token=${encodeURIComponent(t)}`
     let ws
     try { ws = new WebSocket(url) } catch (e) { setErr(e.message); return }
-    ws.onopen = () => setConnected(true)
-    ws.onclose = () => setConnected(false)
+    ws.onopen = () => { setConnected(true); wsRef.current = ws }
+    ws.onclose = () => { setConnected(false); if (wsRef.current === ws) wsRef.current = null }
     ws.onerror = () => setErr('Live channel dropped. Refresh to reconnect.')
-    ws.onmessage = (m) => {
-      try { setEvents((e) => [...e, JSON.parse(m.data)]) } catch { /* ignore */ }
+    ws.onmessage = async (m) => {
+      let ev
+      try { ev = JSON.parse(m.data) } catch { return }
+      if (ev.type === 'note') {
+        setNotes((prev) => {
+          if (prev.some((n) => n.id === ev.note_id)) return prev
+          return [
+            ...prev,
+            { id: ev.note_id, author_name: ev.author_name, body: ev.body, created_at: ev.at },
+          ]
+        })
+        return
+      }
+      if (ev.type === 'rtc-answer') {
+        const pc = pcRef.current
+        if (!pc || !ev.sdp) return
+        try { await pc.setRemoteDescription(new RTCSessionDescription(ev.sdp)) }
+        catch (e) { setErr(`Answer failed: ${e.message}`) }
+        return
+      }
+      if (ev.type === 'rtc-ice') {
+        const pc = pcRef.current
+        if (!pc || !ev.candidate) return
+        try { await pc.addIceCandidate(new RTCIceCandidate(ev.candidate)) }
+        catch { /* ignore late/dup ICE */ }
+        return
+      }
+      setEvents((e) => [...e, ev])
     }
-    return () => { try { ws.close() } catch { /* ignore */ } }
+    return () => {
+      try { ws.close() } catch { /* ignore */ }
+      hangupBargeIn()
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId])
 
   useEffect(() => {
@@ -309,26 +358,148 @@ function WatchLive({ sessionId }) {
     return acc
   }, [])
 
+  async function submitNote(e) {
+    e?.preventDefault?.()
+    const body = draft.trim()
+    if (!body || savingNote) return
+    setSavingNote(true)
+    try {
+      const saved = await api.addNote(sessionId, body)
+      setNotes((prev) =>
+        prev.some((n) => n.id === saved.id) ? prev : [...prev, saved]
+      )
+      setDraft('')
+    } catch (ex) {
+      setErr(ex.message)
+    } finally {
+      setSavingNote(false)
+    }
+  }
+
+  async function startBargeIn() {
+    if (callState !== 'idle') return
+    setCallState('connecting'); setErr('')
+    try {
+      const pc = new RTCPeerConnection({
+        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+      })
+      pcRef.current = pc
+      pc.onicecandidate = (e) => {
+        if (e.candidate) sendWs({ type: 'rtc-ice', candidate: e.candidate })
+      }
+      pc.ontrack = (e) => {
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = e.streams[0]
+          remoteAudioRef.current.play().catch(() => { /* autoplay */ })
+        }
+      }
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'connected') setCallState('live')
+        else if (['failed', 'closed', 'disconnected'].includes(pc.connectionState)) {
+          hangupBargeIn()
+        }
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      localStreamRef.current = stream
+      stream.getAudioTracks().forEach((t) => pc.addTrack(t, stream))
+      const offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+      sendWs({ type: 'rtc-offer', sdp: pc.localDescription })
+    } catch (e) {
+      setErr(`Couldn't start call: ${e.message}`)
+      hangupBargeIn()
+    }
+  }
+
+  function hangupBargeIn() {
+    if (pcRef.current) sendWs({ type: 'hr-leave' })
+    try { pcRef.current?.close() } catch { /* ignore */ }
+    pcRef.current = null
+    try { localStreamRef.current?.getTracks().forEach((t) => t.stop()) } catch { /* ignore */ }
+    localStreamRef.current = null
+    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null
+    setCallState('idle')
+  }
+
   return (
-    <div className="watch-live" ref={scroller}>
-      <div className="row" style={{ marginBottom: 8 }}>
-        <span className={`pulse ${connected ? 'on' : ''}`} />
-        <span className="small muted">
-          {connected ? 'Live · streaming from candidate browser' : 'Connecting…'}
-        </span>
-      </div>
-      {err && <div className="err">{err}</div>}
-      {rows.length === 0 && <p className="muted small">Waiting for the candidate to start speaking…</p>}
-      {rows.map((r, i) => (
-        <div key={i} className="watch-row">
-          <div><strong>Interviewer:</strong> {r.q}</div>
-          <div>
-            <strong>Candidate:</strong>{' '}
-            {r.a || <em className="muted">…</em>}
-            {r.partial && <em className="muted"> {r.partial}</em>}
-          </div>
+    <div className="watch-live-grid">
+      <div className="watch-live" ref={scroller}>
+        <div className="row" style={{ marginBottom: 8 }}>
+          <span className={`pulse ${connected ? 'on' : ''}`} />
+          <span className="small muted">
+            {connected ? 'Live · streaming from candidate browser' : 'Connecting…'}
+          </span>
         </div>
-      ))}
+        {err && <div className="err">{err}</div>}
+        {rows.length === 0 && <p className="muted small">Waiting for the candidate to start speaking…</p>}
+        {rows.map((r, i) => (
+          <div key={i} className="watch-row">
+            <div><strong>Interviewer:</strong> {r.q}</div>
+            <div>
+              <strong>Candidate:</strong>{' '}
+              {r.a || <em className="muted">…</em>}
+              {r.partial && <em className="muted"> {r.partial}</em>}
+            </div>
+          </div>
+        ))}
+      </div>
+      <div className="watch-notes">
+        <div className="row" style={{ marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
+          {callState === 'idle' && (
+            <button className="btn go sm" onClick={startBargeIn}>
+              Join call (talk to candidate)
+            </button>
+          )}
+          {callState === 'connecting' && (
+            <button className="btn sm" disabled>Connecting…</button>
+          )}
+          {callState === 'live' && (
+            <>
+              <span className="pulse on" />
+              <span className="small">On the call with candidate</span>
+              <button className="btn stop sm" onClick={hangupBargeIn}>Leave call</button>
+            </>
+          )}
+        </div>
+        <audio ref={remoteAudioRef} autoPlay playsInline />
+        <div className="small" style={{ marginBottom: 6 }}>
+          <strong>Your notes</strong>
+          <span className="muted"> — shared with other recruiters watching this session</span>
+        </div>
+        <div className="notes-list">
+          {notes.length === 0 && (
+            <p className="muted small" style={{ margin: '4px 0' }}>
+              No notes yet. Jot points as the interview runs — they're stamped and saved.
+            </p>
+          )}
+          {notes.map((n) => (
+            <div key={n.id} className="note-item">
+              <div className="note-meta small muted">
+                {n.author_name} · {new Date(n.created_at).toLocaleTimeString()}
+              </div>
+              <div className="note-body">{n.body}</div>
+            </div>
+          ))}
+        </div>
+        <form onSubmit={submitNote} style={{ marginTop: 8 }}>
+          <textarea
+            className="field"
+            rows={2}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="Add a note… (Enter to save, Shift+Enter for newline)"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitNote() }
+            }}
+          />
+          <div className="row" style={{ marginTop: 6 }}>
+            <button className="btn sm" disabled={savingNote || !draft.trim()}>
+              {savingNote ? 'Saving…' : 'Save note'}
+            </button>
+            <span className="muted small">Notes appear in the audit log too.</span>
+          </div>
+        </form>
+      </div>
     </div>
   )
 }
