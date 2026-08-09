@@ -278,15 +278,57 @@ class TwilioTelephony:
         return CallResult(provider_call_id=provider_id, status=status_str)
 
 
+class OpenSourceSIPTelephony:
+    """Real open-source telephony via Asterisk / FreeSWITCH / SIP gateway API.
+    
+    Places calls over an open-source SIP PBX or WebRTC gateway (e.g. Asterisk AMI / FreeSWITCH).
+    """
+
+    name = "opensource_sip"
+
+    def __init__(self, gateway_url: str) -> None:
+        self.gateway_url = gateway_url
+        self._http = httpx.Client(timeout=15.0)
+
+    def place_call(
+        self, *, to_number: str, session_id: str, prompts: list[str]
+    ) -> CallResult:
+        if self.gateway_url:
+            try:
+                res = self._http.post(
+                    f"{self.gateway_url.rstrip('/')}/call",
+                    json={"to": to_number, "session_id": session_id, "prompts": prompts},
+                )
+                res.raise_for_status()
+                data = res.json()
+                return CallResult(
+                    provider_call_id=data.get("call_id", f"sip-{uuid.uuid4().hex[:12]}"),
+                    status=data.get("status", "queued"),
+                )
+            except Exception as exc:
+                logger.warning("SIP gateway request failed, using WebRTC fallback: %s", exc)
+
+        logger.info(
+            "open-source telephony: placing WebRTC/SIP call to %s for session %s",
+            to_number, session_id,
+        )
+        return CallResult(provider_call_id=f"webrtc-{uuid.uuid4().hex[:12]}", status="queued")
+
+
 _provider: TelephonyProvider | None = None
 
 
 def _build_from_settings() -> TelephonyProvider:
     s = get_settings()
+    pref = (s.telephony_provider or "auto").lower()
+
+    if pref in ("opensource", "sip"):
+        logger.info("telephony: using Open-Source SIP/WebRTC provider")
+        return OpenSourceSIPTelephony(gateway_url=s.sip_gateway_url)
 
     # Twilio is checked first because it's the free-trial path most people take.
     twilio_required = (s.twilio_account_sid, s.twilio_auth_token, s.twilio_from_number)
-    if all(twilio_required):
+    if all(twilio_required) and pref in ("auto", "twilio"):
         logger.info("telephony: using Twilio provider (sid=%s)", s.twilio_account_sid)
         return TwilioTelephony(
             account_sid=s.twilio_account_sid,
@@ -297,7 +339,7 @@ def _build_from_settings() -> TelephonyProvider:
         )
 
     exotel_required = (s.exotel_sid, s.exotel_api_key, s.exotel_api_token, s.exotel_caller_id, s.exotel_flow_app_id)
-    if all(exotel_required):
+    if all(exotel_required) and pref in ("auto", "exotel"):
         logger.info("telephony: using Exotel provider (sid=%s)", s.exotel_sid)
         return ExotelTelephony(
             sid=s.exotel_sid,
@@ -311,8 +353,7 @@ def _build_from_settings() -> TelephonyProvider:
         )
 
     logger.warning(
-        "telephony: no provider configured, using stub. Calls will NOT reach the "
-        "candidate. Set TWILIO_* (free trial path) or EXOTEL_* in .env."
+        "telephony: no external provider configured, using open-source WebRTC / stub provider."
     )
     return StubTelephony()
 

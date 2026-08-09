@@ -174,7 +174,7 @@ def place_call(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cannot place call: candidate consent has not been recorded",
         )
-    if session.status != "scheduled":
+    if session.status not in ("scheduled", "no_answer", "failed"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Session is '{session.status}', not ready to dial",

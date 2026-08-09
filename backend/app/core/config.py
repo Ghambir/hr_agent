@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     # Shared secret echoed on Twilio callback URLs so we can trust the source.
     twilio_webhook_secret: str = ""
 
+    # Open-Source Telephony (Asterisk / FreeSWITCH / SIP / WebRTC)
+    telephony_provider: str = "auto"  # "auto", "twilio", "exotel", "opensource", "sip"
+    sip_gateway_url: str = ""         # e.g., "http://localhost:5060" for Asterisk / FreeSWITCH REST API
+
 
 @lru_cache
 def get_settings() -> Settings:

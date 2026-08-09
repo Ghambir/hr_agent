@@ -128,58 +128,46 @@ function CallCard({ c, provider, onChange }) {
         </div>
       )}
 
-      {c.status === 'awaiting_consent' && (
+      {inviteUrl && ['awaiting_consent', 'scheduled', 'in_progress'].includes(c.status) && (
         <div style={{ marginTop: 12 }}>
-          {inviteUrl && (
-            <ShareLink
-              url={inviteUrl}
-              candidate={c.candidate_name}
-              isLocalhost={isLocalhost}
-              onCopied={() => setNote('Link copied.')}
-            />
-          )}
-          {/* Verbal-consent + Place-the-call only make sense with a real
-              telephony provider. In stub mode they lead to a dead end. */}
-          {phoneMode && (
-            <>
-              <p className="small muted" style={{ marginTop: 8 }}>
-                Or, if you already spoke with them and they consented verbally, record it here.
-              </p>
-              <div className="row">
-                <button className="btn go" disabled={busy}
-                  onClick={() => act(() => api.consent(c.session_id, { consent_given: true, method: 'verbal' }),
-                    'Consent recorded. You can dial now.')}>
-                  They consented (verbal)
-                </button>
-                <button className="btn stop" disabled={busy}
-                  onClick={() => act(() => api.consent(c.session_id, { consent_given: false, method: 'verbal' }),
-                    'Marked as declined.')}>
-                  They declined
-                </button>
-              </div>
-            </>
-          )}
+          <ShareLink
+            url={inviteUrl}
+            candidate={c.candidate_name}
+            isLocalhost={isLocalhost}
+            onCopied={() => setNote('Link copied.')}
+          />
         </div>
       )}
 
-      {c.status === 'scheduled' && c.consent_given && phoneMode && (
+      {c.status === 'awaiting_consent' && (
+        <div style={{ marginTop: 8 }}>
+          <p className="small muted" style={{ marginTop: 8 }}>
+            Or, if you already spoke with them and they consented verbally, record it here.
+          </p>
+          <div className="row">
+            <button className="btn go" disabled={busy}
+              onClick={() => act(() => api.consent(c.session_id, { consent_given: true, method: 'verbal' }),
+                'Consent recorded. You can dial now.')}>
+              They consented (verbal)
+            </button>
+            <button className="btn stop" disabled={busy}
+              onClick={() => act(() => api.consent(c.session_id, { consent_given: false, method: 'verbal' }),
+                'Marked as declined.')}>
+              They declined
+            </button>
+          </div>
+        </div>
+      )}
+
+      {['scheduled', 'no_answer', 'failed'].includes(c.status) && c.consent_given && (
         <div style={{ marginTop: 12 }} className="row">
           <button className="btn go" disabled={busy}
             onClick={() => act(() => api.placeCall(c.session_id), 'Call placed.')}>
-            {busy ? 'Dialling' : 'Place the call'}
+            {busy ? 'Dialling…' : c.status === 'scheduled' ? 'Place the call' : 'Retry call'}
           </button>
-          <span className="muted small">Consent on record.</span>
-        </div>
-      )}
-
-      {c.status === 'scheduled' && c.consent_given && !phoneMode && (
-        <div className="err" style={{ borderLeftColor: 'var(--signal)', marginTop: 12 }}>
-          <strong>This session is stuck in "scheduled" from the phone flow.</strong>
-          <div className="small muted">
-            No phone provider is configured, so there's no way to actually dial. Ask the
-            candidate to complete the interview through the browser link instead — copy it
-            from a fresh interview, or delete this one and start over.
-          </div>
+          <span className="muted small">
+            Consent on record. {!phoneMode && '(Stub/Demo mode)'}
+          </span>
         </div>
       )}
 
@@ -189,7 +177,36 @@ function CallCard({ c, provider, onChange }) {
             <button className="btn go" onClick={() => setWatching(!watching)}>
               {watching ? 'Stop watching' : 'Watch live'}
             </button>
-            <span className="muted small">Live transcript streams from the candidate's browser.</span>
+            {!phoneMode && (
+              <button
+                className="btn sm"
+                disabled={busy}
+                onClick={() => {
+                  const sampleTranscript =
+                    'Interviewer: Walk me through your most relevant experience. ' +
+                    'Candidate: I have spent five years building backend services in Python, ' +
+                    'mostly with FastAPI and PostgreSQL. At my last company I owned the payments ' +
+                    'service which handled about two hundred requests per second. I containerised ' +
+                    'it with Docker and moved it onto managed infrastructure, which cut our ' +
+                    'deployment time from an hour to under ten minutes. ' +
+                    'Interviewer: Describe a difficult problem you solved. ' +
+                    'Candidate: We had a slow query bringing down the reporting dashboard. ' +
+                    'I profiled it, found a missing composite index, and restructured the query ' +
+                    'to avoid a full table scan. Response time went from twelve seconds to under ' +
+                    'four hundred milliseconds. ' +
+                    'Interviewer: What is your notice period? ' +
+                    'Candidate: I have a thirty day notice period and I am available to start ' +
+                    'immediately after that.'
+                  act(
+                    () => api.submitTranscript(c.session_id, { transcript: sampleTranscript, duration_seconds: 360 }),
+                    'Simulated call completed and evaluated. Report is ready for decision.'
+                  )
+                }}
+              >
+                Simulate Call Completion
+              </button>
+            )}
+            <span className="muted small">Live transcript streams from candidate browser.</span>
           </div>
           {watching && <WatchLive sessionId={c.session_id} />}
           <p className="small muted" style={{ marginTop: 12 }}>
