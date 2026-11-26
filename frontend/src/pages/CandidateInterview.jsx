@@ -44,7 +44,6 @@ export default function CandidateInterview() {
       const s = await api.publicSession(token)
       setSession(s)
       if (s.already_completed) setStage('already')
-      else if (s.consent_given) setStage('interview')
       else setStage('consent')
     } catch (e) { setErr(e.message) }
   }, [token])
